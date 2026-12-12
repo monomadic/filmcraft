@@ -873,6 +873,28 @@ impl MediaSource for MkvSource {
         Ok(self.video.frame_late(&MkvVideo { src: self, track: ti }, target, late)?)
     }
 
+    fn video_times(&self) -> Option<filmcraft_media::VideoTimes> {
+        let ti = self.vtrack?;
+        let track = &self.file.tracks[ti];
+        // VP8 keeps hidden frames as blocks of their own, which `sample_at` steps over: a list
+        // of block times would name frames nobody sees.
+        if matches!(track.codec, Codec::Vp8) {
+            return None;
+        }
+        // Sample times are stored with the media origin already taken off (`rebase`,
+        // `sample_of`), as `video_frame` looks them up.
+        let (mut times, complete): (Vec<Tick>, bool) = if let Some(lazy) = &self.lazy {
+            let st = lazy.lock().unwrap_or_else(PoisonError::into_inner);
+            let all = st.window.0 == 0 && st.window.1 + 1 >= st.spans.len() && !st.samples.is_empty();
+            (st.samples.iter().map(|s| to_tick(track, s.pts)).collect(), all)
+        } else {
+            (track.samples.iter().map(|s| to_tick(track, s.pts)).collect(), true)
+        };
+        times.sort_unstable();
+        times.dedup();
+        Some(filmcraft_media::VideoTimes { times, complete })
+    }
+
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.audio_stream(0, start, frames, sample_rate)
     }
@@ -1015,6 +1037,8 @@ mod origin_tests {
         };
         let seen: Vec<u8> = (0..10).map(level).collect();
         assert!(seen.windows(2).all(|p| p[0] < p[1]), "one picture per frame, in order: {seen:?}");
+        let times = src.video_times().expect("frame times").times;
+        assert_eq!(times, (0..10).map(|k| Tick::from_rational(k, 1, 25)).collect::<Vec<_>>(), "on the rebased clock");
         let sound = src.audio(0, 48_000 * 2 / 5, 48_000).unwrap();
         assert!(sound.channels[0][9_590].abs() < 0.001, "silent before the delay");
         assert!((sound.channels[0][9_610] - 0.5).abs() < 0.001, "sound 0.2 s after the first picture");
@@ -1121,6 +1145,33 @@ mod lazy_index_tests {
         let (_, full) = sources();
         assert_eq!(src.info().duration, full.info().duration);
         assert_eq!(src.info().video.as_ref().map(|v| v.frame_rate), full.info().video.as_ref().map(|v| v.frame_rate));
+    }
+
+    /// `video_times` names the frames `video_frame` serves: every frame of the full index, and
+    /// the run of the lazy window around the last request, both on the same times.
+    #[test]
+    fn video_times_are_the_frames_requests_resolve_to() {
+        let (lazy, full) = sources();
+        let all = full.video_times().expect("a full index knows its frames");
+        assert!(all.complete);
+        assert_eq!(all.times, (0..FRAMES).map(|k| Tick::from_rational(k, 1, FPS)).collect::<Vec<_>>());
+        let _ = pixels(&lazy, 125);
+        let run = lazy.video_times().expect("the lazy window knows its run");
+        assert!(!run.complete, "a window in the middle is not the whole clip");
+        assert!(run.times.contains(&Tick::from_rational(125, 1, FPS)), "the window holds the frame asked for");
+        let first = all.times.iter().position(|t| *t == run.times[0]).expect("on the full index's times");
+        assert_eq!(run.times, all.times[first..first + run.times.len()], "one run of consecutive frames");
+        // a frame's own time and one track unit (1 ms) before the next both show it; a request
+        // rounds to the nearest unit, so half a unit before the next start is already the next
+        let unit = filmcraft_time::TICKS_PER_SECOND / 1000;
+        for (k, t) in run.times.iter().enumerate().take(run.times.len() - 1) {
+            let before_next = Tick(run.times[k + 1].0 - unit);
+            let frame = (t.0 * FPS) as f64 / filmcraft_time::TICKS_PER_SECOND as f64;
+            assert_eq!(pixels(&lazy, frame.round() as i64), pixels(&full, frame.round() as i64));
+            let a = lazy.video_frame(FrameRequest::full(*t)).unwrap();
+            let b = lazy.video_frame(FrameRequest::full(before_next)).unwrap();
+            assert!(Arc::ptr_eq(&a, &b), "frame {k} of the run holds until the next starts");
+        }
     }
 
     #[test]

@@ -454,6 +454,19 @@ impl MediaSource for Mp4Source {
         Ok(f)
     }
 
+    fn video_times(&self) -> Option<filmcraft_media::VideoTimes> {
+        let t = &self.file.tracks[self.vtrack?];
+        let ts = i64::from(t.timescale);
+        if ts <= 0 {
+            return None;
+        }
+        // Edit-adjusted presentation times: what `video_at` looks requests up by.
+        let mut times: Vec<Tick> = (0..t.samples.len()).filter_map(|k| t.presentation_pts(k)).map(|p| Tick::from_rational(p, 1, ts)).collect();
+        times.sort_unstable();
+        times.dedup();
+        Some(filmcraft_media::VideoTimes { times, complete: true })
+    }
+
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.audio_stream(0, start, frames, sample_rate)
     }
@@ -873,6 +886,9 @@ mod tests {
         };
         let seen: Vec<u32> = (0..4).map(luma).collect();
         assert!(seen.windows(2).all(|w| w[0] < w[1]), "one picture per frame, in order: {seen:?}");
+        let times = src.video_times().expect("frame times");
+        assert!(times.complete);
+        assert_eq!(times.times, (0..4).map(|k| Tick::from_rational(k, 1, 25)).collect::<Vec<_>>(), "where the pictures start");
     }
 
     /// Overwrite the big-endian u32 `skip` bytes after the first `fourcc` box type.

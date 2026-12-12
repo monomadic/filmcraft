@@ -140,6 +140,18 @@ impl MediaInfo {
     }
 }
 
+/// Start times of video frames in media time, sorted: the frames
+/// [`MediaSource::video_frame`] resolves its requests against (a request at `t` gets the
+/// last of these at or before `t`, after the source rounds `t` to its own timebase).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoTimes {
+    pub times: Vec<Tick>,
+    /// `times` holds every frame of the stream. When false they are one run of consecutive
+    /// frames (the part a lazily indexed source has read so far), and frames before and after
+    /// the run exist but are not indexed yet.
+    pub complete: bool,
+}
+
 /// A request for a video frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameRequest {
@@ -159,6 +171,11 @@ pub trait MediaSource: Send + Sync {
     fn info(&self) -> &MediaInfo;
     /// The frame displayed at media time `req.time`.
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>>;
+    /// The start times of the video frames this source has indexed, or `None` when it cannot
+    /// say (no video, or a container that does not keep a per-frame table).
+    fn video_times(&self) -> Option<VideoTimes> {
+        None
+    }
     /// `frames` audio frames starting at sample index `start` (at `sample_rate`, media time).
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer>;
     /// Like [`audio`](Self::audio) for audio stream `stream` (an index into
