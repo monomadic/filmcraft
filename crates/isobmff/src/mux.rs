@@ -23,11 +23,16 @@ pub struct WriterOptions {
     pub movie_timescale: u32,
     /// Text metadata written to `moov/udta` (keys like `©nam`, `©ART`, `©cmt`, `©too`).
     pub metadata: Vec<(String, String)>,
+    /// Bytes reserved in a `free` box after `ftyp` (0: none). [`Mp4Writer::finish`] writes the
+    /// `moov` there when it fits, with a `free` box over the rest: the file starts fast with
+    /// nothing moved, and the padding left is room to edit metadata in place. A `moov` that does
+    /// not fit goes after `mdat`, as without a reserve.
+    pub reserve_moov: u64,
 }
 
 impl WriterOptions {
     pub fn new(brand: Brand) -> Self {
-        WriterOptions { brand, movie_timescale: 1000, metadata: Vec::new() }
+        WriterOptions { brand, movie_timescale: 1000, metadata: Vec::new(), reserve_moov: 0 }
     }
 }
 
@@ -509,6 +514,8 @@ pub struct Mp4Writer<W: Write + Seek> {
     w: W,
     opts: WriterOptions,
     tracks: Vec<WTrack>,
+    /// Offset and length of the `free` box reserved for the `moov` (length 0: none).
+    reserve: (u64, u64),
     /// Offset of the placeholder box (8 bytes) preceding the mdat header.
     pad_pos: u64,
     mdat_pos: u64,
@@ -522,13 +529,23 @@ impl<W: Write + Seek> Mp4Writer<W> {
         let start = w.stream_position()?;
         let mut b = BoxBuf::new();
         write_ftyp(&mut b, opts.brand);
+        let reserve_pos = start + b.len() as u64;
+        let reserve_len = match opts.reserve_moov {
+            0 => 0,
+            n => {
+                let n = n.clamp(8, u32::MAX as u64);
+                let zeros = vec![0u8; usize::try_from(n - 8).map_err(|_| Error::Mux("reserve too large".into()))?];
+                b.leaf(b"free", &zeros);
+                n
+            }
+        };
         let pad_pos = start + b.len() as u64;
         b.leaf(if opts.brand == Brand::Mov { b"wide" } else { b"free" }, &[]);
         let mdat_pos = start + b.len() as u64;
         b.leaf(b"mdat", &[]);
         w.write_all(&b.buf)?;
         let pos = start + b.len() as u64;
-        Ok(Mp4Writer { w, opts, tracks: Vec::new(), pad_pos, mdat_pos, pos, last_track: None })
+        Ok(Mp4Writer { w, opts, tracks: Vec::new(), reserve: (reserve_pos, reserve_len), pad_pos, mdat_pos, pos, last_track: None })
     }
 
     /// Add a track; returns its index (track ids are index + 1).
@@ -681,13 +698,38 @@ impl<W: Write + Seek> Mp4Writer<W> {
         Ok(b.buf)
     }
 
-    /// Finish the file with `moov` after `mdat`. Returns the underlying writer.
+    /// Finish the file: `moov` in the reserved space when it fits
+    /// ([`WriterOptions::reserve_moov`]), otherwise after `mdat`. Returns the underlying writer.
     pub fn finish(mut self) -> Result<W> {
         self.finish_mdat()?;
         let moov = self.build_moov(0, false)?;
-        self.w.write_all(&moov)?;
+        if !self.moov_in_reserve(&moov)? {
+            self.w.write_all(&moov)?;
+        }
         self.w.flush()?;
         Ok(self.w)
+    }
+
+    /// Write `moov` and a `free` box over the rest of the reserve, if it fits (exactly, or with
+    /// room for the `free` header). The writer is left at the end of the file either way.
+    fn moov_in_reserve(&mut self, moov: &[u8]) -> Result<bool> {
+        let (at, room) = self.reserve;
+        let len = moov.len() as u64;
+        if room == 0 || !(len == room || len + 8 <= room) {
+            return Ok(false);
+        }
+        let mut out = moov.to_vec();
+        let rest = room - len;
+        if rest > 0 {
+            let mut b = BoxBuf::new();
+            let zeros = vec![0u8; usize::try_from(rest - 8).map_err(|_| Error::Mux("reserve too large".into()))?];
+            b.leaf(b"free", &zeros);
+            out.extend_from_slice(&b.buf);
+        }
+        self.w.seek(SeekFrom::Start(at))?;
+        self.w.write_all(&out)?;
+        self.w.seek(SeekFrom::Start(self.pos))?;
+        Ok(true)
     }
 }
 
@@ -696,6 +738,11 @@ impl<W: Read + Write + Seek> Mp4Writer<W> {
     pub fn finish_faststart(mut self) -> Result<W> {
         self.finish_mdat()?;
         let mut moov = self.build_moov(0, false)?;
+        // A reserve that holds the `moov` makes the shift unnecessary.
+        if self.moov_in_reserve(&moov)? {
+            self.w.flush()?;
+            return Ok(self.w);
+        }
         let mut force = false;
         loop {
             let shift = moov.len() as u64;
@@ -934,6 +981,59 @@ mod tests {
                 assert!(f.moov_offset < t.samples[0].offset);
             }
         }
+    }
+
+    /// The top-level box types of `out`, in order.
+    fn top_boxes(out: &[u8]) -> Vec<String> {
+        let mut at = 0usize;
+        let mut kinds = Vec::new();
+        while at + 8 <= out.len() {
+            let size = u32::from_be_bytes(out[at..at + 4].try_into().unwrap()) as usize;
+            kinds.push(String::from_utf8_lossy(&out[at + 4..at + 8]).into_owned());
+            if size < 8 {
+                break;
+            }
+            at += size;
+        }
+        kinds
+    }
+
+    fn reserved(reserve: u64, fast: bool) -> Vec<u8> {
+        let mut opts = WriterOptions::new(Brand::Mp4);
+        opts.reserve_moov = reserve;
+        opts.metadata.push(("©nam".into(), "Reserved".into()));
+        let mut w = Mp4Writer::new(Cursor::new(Vec::new()), opts).unwrap();
+        let v = w.add_track(TrackConfig::new(avc_entry(), 12800)).unwrap();
+        for i in 0..20u8 {
+            w.write_sample(v, WriteSample { data: &[i; 50], duration: 512, composition_offset: 0, is_sync: i % 5 == 0 }).unwrap();
+        }
+        if fast { w.finish_faststart() } else { w.finish() }.unwrap().into_inner()
+    }
+
+    #[test]
+    fn the_moov_goes_in_the_reserve_with_padding_after_it() {
+        for fast in [false, true] {
+            let out = reserved(4096, fast);
+            assert_eq!(top_boxes(&out), ["ftyp", "moov", "free", "free", "mdat"], "fast {fast}");
+            let f = crate::open(out.as_slice()).unwrap();
+            assert!(f.moov_offset < f.tracks[0].samples[0].offset);
+            for i in 0..20 {
+                assert_eq!(f.read_sample(out.as_slice(), 0, i).unwrap(), vec![i as u8; 50]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_moov_too_big_for_the_reserve_goes_after_the_mdat() {
+        let out = reserved(64, false);
+        assert_eq!(top_boxes(&out), ["ftyp", "free", "free", "mdat", "moov"]);
+        let f = crate::open(out.as_slice()).unwrap();
+        assert_eq!(f.read_sample(out.as_slice(), 0, 7).unwrap(), vec![7u8; 50]);
+        // faststart still moves it in front, after the unused reserve.
+        let out = reserved(64, true);
+        assert_eq!(top_boxes(&out), ["ftyp", "free", "moov", "free", "mdat"]);
+        let f = crate::open(out.as_slice()).unwrap();
+        assert_eq!(f.read_sample(out.as_slice(), 0, 7).unwrap(), vec![7u8; 50]);
     }
 
     #[test]
