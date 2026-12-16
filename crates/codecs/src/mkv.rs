@@ -540,10 +540,13 @@ impl MkvSource {
             return Err(CodecError::Unsupported("no playable tracks".into()));
         }
         let main = vtrack.or(atracks.first().copied());
-        // The Segment's end (`Info/Duration` or the last sample), in Segment time.
-        let segment_end = match file.duration_ns() {
+        // The Segment's end, in Segment time: `Info/Duration`, else where the last picture or sound
+        // ends (a subtitle shown past it would only hold the last picture).
+        let segment_end = match file.info.duration.and_then(|_| file.duration_ns()) {
             Some(ns) => Tick::from_rational(i64::try_from(ns).unwrap_or(i64::MAX), 1, 1_000_000_000),
-            None => main.and_then(|i| track_end(&file, i)).map(|(end, t)| to_tick(t, end)).unwrap_or_default(),
+            None => {
+                vtrack.into_iter().chain(atracks.iter().copied()).filter_map(|i| track_end(&file, i)).map(|(end, t)| to_tick(t, end)).max().unwrap_or_default()
+            }
         };
         // Media time zero is the first picture (or sound): the streams start at their common origin.
         let origin = media_origin(&file, vtrack, &atracks);
@@ -1028,6 +1031,28 @@ mod origin_tests {
         let sound = src.audio(0, 48_000 * 2 / 5, 48_000).unwrap();
         assert!(sound.channels[0][9_590].abs() < 0.001, "silent before the delay");
         assert!((sound.channels[0][9_610] - 0.5).abs() < 0.001, "sound 0.2 s after the first picture");
+    }
+
+    /// With no stated length, a subtitle shown past the last picture does not lengthen the clip: it
+    /// would only hold that picture.
+    #[test]
+    fn a_subtitle_past_the_last_picture_does_not_lengthen_the_clip() {
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MJPEG");
+        v.video_size = Some((16, 16));
+        v.default_duration_ns = Some(40_000_000);
+        let s = TrackSpec::new(TrackKind::Subtitle, "S_TEXT/WEBVTT");
+        let mut w = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![v, s], MuxOptions::default()).unwrap();
+        for k in 0..10u8 {
+            w.write_frame(0, i64::from(k) * 40_000_000, true, &picture(k), None).unwrap();
+            if k == 5 {
+                w.write_frame(1, 200_000_000, true, b"a line", Some(3_000_000_000)).unwrap();
+            }
+        }
+        let mut bytes = w.finish().unwrap().into_inner();
+        let at = bytes.windows(3).position(|w| w == [0x44, 0x89, 0x88]).expect("an 8-byte Info/Duration") + 3;
+        bytes[at..at + 8].fill(0);
+        let src = super::MkvSource::open("captioned.mkv", bytes.into()).unwrap();
+        assert_eq!(src.info().duration, Tick::from_rational(10, 1, 25), "ten pictures at 25 fps");
     }
 }
 
