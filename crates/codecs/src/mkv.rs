@@ -311,6 +311,14 @@ fn rebase(file: &mut MkvFile, origin: i64) {
     }
 }
 
+/// `Info/Duration` when it states a length. A muxer that writes the element first and fills it in at
+/// the end leaves 0 when it never gets there (an interrupted export, a capture still running), and
+/// 0 there means "unknown": ffmpeg, mpv and VLC all measure such a file from its blocks. Taken as
+/// the length it made the clip one frame long.
+fn stated_duration(file: &MkvFile) -> Option<f64> {
+    file.info.duration.filter(|d| *d > 0.0)
+}
+
 /// End of the last sample of track `i`, in its timebase.
 fn track_end(file: &MkvFile, i: usize) -> Option<(i64, &filmcraft_matroska::Track)> {
     let t = file.tracks.get(i)?;
@@ -530,6 +538,8 @@ impl MkvSource {
     pub fn open_reader(name: &str, reader: filmcraft_media::SharedReader) -> crate::Result<Self> {
         let bytes = crate::Src(reader);
         let mut file = filmcraft_matroska::open(&bytes).map_err(|e| CodecError::Container(e.to_string()))?;
+        // a stated 0 is no length: the samples give it, as when `Info/Duration` is absent
+        file.info.duration = stated_duration(&file);
         let vtrack = file.tracks.iter().position(|t| t.kind == TrackKind::Video && !t.samples.is_empty());
         // every audio track is a stream (the track count comes from the file: capped)
         let atracks: Vec<usize> = file
@@ -546,10 +556,13 @@ impl MkvSource {
             return Err(CodecError::Unsupported("no playable tracks".into()));
         }
         let main = vtrack.or(atracks.first().copied());
-        // The Segment's end (`Info/Duration` or the last sample), in Segment time.
-        let segment_end = match file.duration_ns() {
+        // The Segment's end, in Segment time: `Info/Duration`, else where the last picture or sound
+        // ends (a subtitle shown past it would only hold the last picture).
+        let segment_end = match file.info.duration.and_then(|_| file.duration_ns()) {
             Some(ns) => Tick::from_rational(i64::try_from(ns).unwrap_or(i64::MAX), 1, 1_000_000_000),
-            None => main.and_then(|i| track_end(&file, i)).map(|(end, t)| to_tick(t, end)).unwrap_or_default(),
+            None => {
+                vtrack.into_iter().chain(atracks.iter().copied()).filter_map(|i| track_end(&file, i)).map(|(end, t)| to_tick(t, end)).max().unwrap_or_default()
+            }
         };
         // Media time zero is the first picture (or sound): the streams start at their common origin.
         let origin = media_origin(&file, vtrack, &atracks);
@@ -1011,6 +1024,47 @@ mod origin_tests {
         let sound = src.audio(0, 48_000 * 2 / 5, 48_000).unwrap();
         assert!(sound.channels[0][9_590].abs() < 0.001, "silent before the delay");
         assert!((sound.channels[0][9_610] - 0.5).abs() < 0.001, "sound 0.2 s after the first picture");
+    }
+
+    /// With no stated length, a subtitle shown past the last picture does not lengthen the clip: it
+    /// would only hold that picture.
+    #[test]
+    fn a_subtitle_past_the_last_picture_does_not_lengthen_the_clip() {
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MJPEG");
+        v.video_size = Some((16, 16));
+        v.default_duration_ns = Some(40_000_000);
+        let s = TrackSpec::new(TrackKind::Subtitle, "S_TEXT/WEBVTT");
+        let mut w = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![v, s], MuxOptions::default()).unwrap();
+        for k in 0..10u8 {
+            w.write_frame(0, i64::from(k) * 40_000_000, true, &picture(k), None).unwrap();
+            if k == 5 {
+                w.write_frame(1, 200_000_000, true, b"a line", Some(3_000_000_000)).unwrap();
+            }
+        }
+        let mut bytes = w.finish().unwrap().into_inner();
+        let at = bytes.windows(3).position(|w| w == [0x44, 0x89, 0x88]).expect("an 8-byte Info/Duration") + 3;
+        bytes[at..at + 8].fill(0);
+        let src = super::MkvSource::open("captioned.mkv", bytes.into()).unwrap();
+        assert_eq!(src.info().duration, Tick::from_rational(10, 1, 25), "ten pictures at 25 fps");
+    }
+
+    /// An interrupted export: the muxer wrote `Info/Duration` as 0 to fill in at the end and never
+    /// did. The clip lasts as long as its blocks; it was one frame long and stalled there.
+    #[test]
+    fn a_zero_duration_is_measured_from_the_blocks() {
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MJPEG");
+        v.video_size = Some((16, 16));
+        v.default_duration_ns = Some(40_000_000);
+        let mut w = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![v], MuxOptions::default()).unwrap();
+        for k in 0..10u8 {
+            w.write_frame(0, i64::from(k) * 40_000_000, true, &picture(k), None).unwrap();
+        }
+        let mut bytes = w.finish().unwrap().into_inner();
+        let at = bytes.windows(3).position(|w| w == [0x44, 0x89, 0x88]).expect("an 8-byte Info/Duration") + 3;
+        assert_ne!(bytes[at..at + 8], [0; 8], "the muxer stated the length");
+        bytes[at..at + 8].fill(0);
+        let src = super::MkvSource::open("partial.mkv", bytes.into()).unwrap();
+        assert_eq!(src.info().duration, Tick::from_rational(10, 1, 25), "ten pictures at 25 fps");
     }
 }
 
