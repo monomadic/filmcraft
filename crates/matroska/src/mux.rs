@@ -1,6 +1,11 @@
 //! Minimal Matroska / WebM muxer: SimpleBlocks (optionally laced), BlockGroups for explicit
 //! durations, Cues, SeekHead, Info with Duration. Output must be `Write + Seek` (sizes and the
 //! SeekHead are back-patched on [`MkvWriter::finish`]).
+//!
+//! With [`MuxOptions::reserve_bytes`] a Void is reserved after `Tracks`, and `finish` puts the
+//! Cues (and any [`MkvWriter::finish_with`] elements) there when they fit: a reader then finds
+//! the whole index in the file's first bytes, with no seek to its end, and the Void left over is
+//! room to edit tags in place.
 
 use std::io::{Seek, SeekFrom, Write};
 
@@ -67,6 +72,9 @@ pub struct MuxOptions {
     pub max_lace_frames: usize,
     pub title: Option<String>,
     pub writing_app: String,
+    /// Bytes reserved after `Tracks` for the Cues and other index/metadata elements (0: none,
+    /// the Cues go after the last Cluster). Anything that does not fit is written at the end.
+    pub reserve_bytes: u64,
 }
 
 impl Default for MuxOptions {
@@ -79,6 +87,7 @@ impl Default for MuxOptions {
             max_lace_frames: 8,
             title: None,
             writing_app: "filmcraft".into(),
+            reserve_bytes: 0,
         }
     }
 }
@@ -117,7 +126,8 @@ struct Pending {
     frames: Vec<Vec<u8>>,
 }
 
-const SEEK_HEAD_SPACE: usize = 128;
+/// Room for the SeekHead: Info, Tracks, Cues and a few more (Chapters, Tags, Attachments).
+const SEEK_HEAD_SPACE: usize = 256;
 
 /// Streaming Matroska/WebM writer.
 pub struct MkvWriter<W: Write + Seek> {
@@ -130,6 +140,8 @@ pub struct MkvWriter<W: Write + Seek> {
     duration_pos: u64,
     info_pos: u64,
     tracks_pos: u64,
+    /// Start and length of the Void reserved after `Tracks` (length 0: none).
+    reserve: (u64, u64),
     cluster: Vec<u8>,
     cluster_ts: Option<i64>,
     cluster_start_ns: i64,
@@ -234,6 +246,15 @@ impl<W: Write + Seek> MkvWriter<W> {
             el(&mut tr, TRACK_ENTRY, &e);
         }
         el(&mut out, TRACKS, &tr);
+        let reserve_pos = base + out.len() as u64;
+        let reserve_len = match opts.reserve_bytes {
+            0 => 0,
+            n => {
+                let n = usize::try_from(n).map_err(|_| Error::Invalid("reserve too large".into()))?.max(2);
+                void(&mut out, n);
+                n as u64
+            }
+        };
         w.write_all(&out)?;
         let has_video = tracks.iter().any(|t| t.kind == TrackKind::Video);
         let n = tracks.len();
@@ -247,6 +268,7 @@ impl<W: Write + Seek> MkvWriter<W> {
             duration_pos,
             info_pos,
             tracks_pos,
+            reserve: (reserve_pos, reserve_len),
             cluster: Vec::new(),
             cluster_ts: None,
             cluster_start_ns: 0,
@@ -394,9 +416,15 @@ impl<W: Write + Seek> MkvWriter<W> {
     }
 
     /// Write Cues, back-patch SeekHead / Segment size / Duration, and return the writer.
-    pub fn finish(mut self) -> Result<W> {
+    pub fn finish(self) -> Result<W> {
+        self.finish_with(&[])
+    }
+
+    /// [`finish`](Self::finish), adding top-level elements (`(id, body)`, such as Chapters or
+    /// Tags) indexed by the SeekHead. Cues first, then these, go in the reserved Void in order
+    /// while they fit; the rest follow the last Cluster.
+    pub fn finish_with(mut self, extra: &[(u32, &[u8])]) -> Result<W> {
         self.flush_cluster()?;
-        let cues_pos = self.w.stream_position()?;
         let mut cues = Vec::new();
         for &(time, track, pos) in &self.cues {
             let mut ctp = Vec::new();
@@ -407,19 +435,57 @@ impl<W: Write + Seek> MkvWriter<W> {
             el(&mut cp, CUE_TRACK_POSITIONS, &ctp);
             el(&mut cues, CUE_POINT, &cp);
         }
-        let has_cues = !cues.is_empty();
-        if has_cues {
+        let mut elements: Vec<(u32, Vec<u8>)> = Vec::new();
+        if !cues.is_empty() {
             let mut out = Vec::new();
             el(&mut out, CUES, &cues);
+            elements.push((CUES, out));
+        }
+        for &(id, body) in extra {
+            let mut out = Vec::new();
+            el(&mut out, id, body);
+            elements.push((id, out));
+        }
+        // Into the reserve while each fits (an exact fit, or room for the Void after it).
+        let (mut front, room) = self.reserve;
+        let front_end = front + room;
+        let mut placed = Vec::new();
+        let mut later = Vec::new();
+        for (id, bytes) in elements {
+            let len = bytes.len() as u64;
+            let fits = later.is_empty() && (front + len == front_end || front + len + 2 <= front_end);
+            if fits {
+                placed.push((id, front, bytes));
+                front += len;
+            } else {
+                later.push((id, bytes));
+            }
+        }
+        let mut index: Vec<(u32, u64)> = Vec::new();
+        let mut end = self.w.stream_position()?;
+        for (id, bytes) in later {
+            index.push((id, end));
+            self.w.write_all(&bytes)?;
+            end += bytes.len() as u64;
+        }
+        if !placed.is_empty() {
+            let mut out = Vec::new();
+            for (id, at, bytes) in &placed {
+                index.push((*id, *at));
+                out.extend_from_slice(bytes);
+            }
+            let rest = front_end - front;
+            if rest > 0 {
+                void(&mut out, usize::try_from(rest).map_err(|_| Error::Invalid("reserve too large".into()))?);
+            }
+            self.w.seek(SeekFrom::Start(self.reserve.0))?;
             self.w.write_all(&out)?;
         }
-        let end = self.w.stream_position()?;
         // SeekHead
         let mut sh = Vec::new();
         let mut entries = vec![(INFO, self.info_pos), (TRACKS, self.tracks_pos)];
-        if has_cues {
-            entries.push((CUES, cues_pos));
-        }
+        index.sort_by_key(|&(_, pos)| pos);
+        entries.extend(index);
         for (id, pos) in entries {
             let mut s = Vec::new();
             let mut idb = Vec::new();
@@ -518,6 +584,70 @@ mod tests {
         assert_eq!(sp.pts, 1230);
         let p = d.next_packet().unwrap().unwrap();
         assert_eq!((p.track, p.pts), (1, 1230));
+    }
+
+    /// Write 50 frames of video (a keyframe every 10) with `reserve` bytes reserved, finishing
+    /// with a Tags element of `tag_len` bytes.
+    fn reserved(reserve: u64, tag_len: usize) -> Vec<u8> {
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MJPEG");
+        v.video_size = Some((16, 16));
+        v.default_duration_ns = Some(40_000_000);
+        let opts = MuxOptions { reserve_bytes: reserve, cluster_duration_ns: 100_000_000, ..Default::default() };
+        let mut m = MkvWriter::new(Cursor::new(Vec::new()), vec![v], opts).unwrap();
+        for i in 0..50i64 {
+            m.write_frame(0, i * 40_000_000, i % 10 == 0, &[i as u8; 64], None).unwrap();
+        }
+        let mut tag = Vec::new();
+        let mut simple = Vec::new();
+        el_str(&mut simple, TAG_NAME, "TITLE");
+        el_str(&mut simple, TAG_STRING, &"x".repeat(tag_len));
+        el(&mut tag, SIMPLE_TAG, &simple);
+        let mut tags = Vec::new();
+        el(&mut tags, TAG, &tag);
+        m.finish_with(&[(TAGS, &tags)]).unwrap().into_inner()
+    }
+
+    fn first_cluster(d: &Demuxer<&[u8]>) -> u64 {
+        d.file().seek_head.iter().filter(|e| e.id == CLUSTER).map(|e| e.position).min().unwrap_or(u64::MAX)
+    }
+
+    #[test]
+    fn cues_and_tags_go_in_the_reserve_when_they_fit() {
+        let bytes = reserved(4096, 16);
+        let d = Demuxer::from_slice(&bytes).unwrap();
+        let f = d.file();
+        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+        assert_eq!(f.cues.len(), 5);
+        assert_eq!(f.tags.len(), 1);
+        let pos = |id| f.seek_head.iter().find(|e| e.id == id).map(|e| e.position).unwrap();
+        // Both indexed before the first cluster, which follows the whole reserve.
+        let cluster = bytes.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).unwrap() as u64;
+        assert!(pos(CUES) < pos(TAGS));
+        assert!(pos(TAGS) < cluster, "{} {}", pos(TAGS), cluster);
+        assert_eq!(first_cluster(&d), u64::MAX, "clusters are not in the SeekHead");
+        let packets: Vec<_> = Demuxer::from_slice(&bytes).unwrap().map(|p| p.unwrap()).collect();
+        assert_eq!(packets.len(), 50);
+    }
+
+    #[test]
+    fn what_does_not_fit_the_reserve_follows_the_clusters() {
+        // Room for the Cues, not for the Tags: the Tags go at the end.
+        let bytes = reserved(160, 400);
+        let d = Demuxer::from_slice(&bytes).unwrap();
+        let f = d.file();
+        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+        assert_eq!((f.cues.len(), f.tags.len()), (5, 1));
+        let pos = |id| f.seek_head.iter().find(|e| e.id == id).map(|e| e.position).unwrap();
+        let cluster = bytes.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).unwrap() as u64;
+        assert!(pos(CUES) < cluster && pos(TAGS) > cluster);
+        // Nothing fits: both at the end, and the reserve stays a Void.
+        let bytes = reserved(8, 16);
+        let f = Demuxer::from_slice(&bytes).unwrap().file().clone();
+        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+        assert_eq!((f.cues.len(), f.tags.len()), (5, 1));
+        // No reserve: as before.
+        let f = Demuxer::from_slice(&reserved(0, 16)).unwrap().file().clone();
+        assert_eq!((f.cues.len(), f.tags.len()), (5, 1));
     }
 
     #[test]
