@@ -129,7 +129,7 @@ impl LazyState {
     fn open(bytes: &crate::Src) -> Option<(MkvFile, LazyState)> {
         let mut demux = Demuxer::with_options(bytes.clone(), OpenOptions { index: false, ..Default::default() }).ok()?;
         let mut file = demux.file().clone();
-        if file.live || file.info.duration.is_none() {
+        if file.live || stated_duration(&file).is_none() {
             return None;
         }
         let track = file.tracks.iter().position(|t| t.kind == TrackKind::Video)?;
@@ -336,6 +336,14 @@ fn rebase(file: &mut MkvFile, origin: i64) {
     }
 }
 
+/// `Info/Duration` when it states a length. A muxer that writes the element first and fills it in at
+/// the end leaves 0 when it never gets there (an interrupted export, a capture still running), and
+/// 0 there means "unknown": ffmpeg, mpv and VLC all measure such a file from its blocks. Taken as
+/// the length it made the clip one frame long.
+fn stated_duration(file: &MkvFile) -> Option<f64> {
+    file.info.duration.filter(|d| *d > 0.0)
+}
+
 /// End of the last sample of track `i`, in its timebase.
 fn track_end(file: &MkvFile, i: usize) -> Option<(i64, &filmcraft_matroska::Track)> {
     let t = file.tracks.get(i)?;
@@ -516,6 +524,8 @@ impl MkvSource {
     }
 
     fn build(name: &str, bytes: crate::Src, mut file: MkvFile, lazy: Option<LazyState>) -> crate::Result<Self> {
+        // a stated 0 is no length: the samples give it, as when `Info/Duration` is absent
+        file.info.duration = stated_duration(&file);
         let vtrack = file.tracks.iter().position(|t| t.kind == TrackKind::Video && !t.samples.is_empty());
         // every audio track is a stream (the track count comes from the file: capped)
         let atracks: Vec<usize> = file
@@ -1096,6 +1106,20 @@ mod lazy_index_tests {
         let f = src.video_frame(FrameRequest::full(Tick::from_rational(frame, 1, FPS))).unwrap();
         let PixelData::Rgba8(px) = &f.data else { panic!("MJPEG decodes to RGBA8") };
         px.to_vec()
+    }
+
+    /// An interrupted export: the muxer wrote `Info/Duration` as 0 to fill in at the end and never did.
+    #[test]
+    fn a_zero_duration_is_measured_from_the_blocks() {
+        let mut bytes = clip().to_vec();
+        let at = bytes.windows(3).position(|w| w == [0x44, 0x89, 0x88]).expect("an 8-byte Info/Duration") + 3;
+        assert_ne!(bytes[at..at + 8], [0; 8], "the muxer stated the length");
+        bytes[at..at + 8].fill(0);
+        let src = super::MkvSource::open_reader("clip.mkv", Arc::new(filmcraft_media::reader::MemReader(bytes.into()))).unwrap();
+        assert!(src.lazy.is_none(), "no length to open the Cues against: the clusters are indexed");
+        assert_eq!(src.info().duration, Tick::from_rational(FRAMES, 1, FPS), "the length of the blocks, not one frame");
+        let (_, full) = sources();
+        assert_eq!(pixels(&src, FRAMES - 1), pixels(&full, FRAMES - 1), "the last picture plays");
     }
 
     fn sources() -> (super::MkvSource, super::MkvSource) {
