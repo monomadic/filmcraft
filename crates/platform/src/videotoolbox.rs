@@ -1,4 +1,4 @@
-//! VideoToolbox (macOS) hardware H.264 / HEVC / VP9 / AV1 decoding.
+//! VideoToolbox (macOS and iOS) hardware H.264 / HEVC / VP9 / AV1 decoding.
 //!
 //! The only module of the workspace with `unsafe` code besides the other FFI modules of this crate
 //! (docs/adr/0001-platform-ffi.md). Rules: every `unsafe` block has a `// SAFETY:` comment; no
@@ -537,22 +537,24 @@ pub fn hardware_available(codec: NalCodec) -> bool {
     unsafe { objc2_video_toolbox::VTIsHardwareDecodeSupported(t) }
 }
 
-/// Whether this Mac has a hardware VP9 decoder (Apple silicon). VP9 is a supplemental decoder:
-/// it must be registered before VideoToolbox offers it.
+/// Whether VideoToolbox offers VP9 hardware decode. Supplemental registration
+/// is macOS-only here because it requires iOS 26.2 on mobile.
 pub fn vp9_hardware_available() -> bool {
+    #[cfg(target_os = "macos")]
     static REGISTER: std::sync::Once = std::sync::Once::new();
     // SAFETY: pure calls with no pointer arguments; registering twice is harmless, done once anyway.
+    #[cfg(target_os = "macos")]
     REGISTER.call_once(|| unsafe { objc2_video_toolbox::VTRegisterSupplementalVideoDecoderIfAvailable(VP9) });
     // SAFETY: as above.
     unsafe { objc2_video_toolbox::VTIsHardwareDecodeSupported(VP9) }
 }
 
-/// Whether this Mac has a hardware AV1 decoder (the media engine of the M3 and later; macOS 14).
-/// Like VP9, a supplemental decoder that must be registered before VideoToolbox offers it; on a
-/// Mac without one the query says so and the stream stays with our decoder.
+/// Whether VideoToolbox offers AV1 hardware decode. See [`vp9_hardware_available`].
 pub fn av1_hardware_available() -> bool {
+    #[cfg(target_os = "macos")]
     static REGISTER: std::sync::Once = std::sync::Once::new();
     // SAFETY: pure calls with no pointer arguments; registering twice is harmless, done once anyway.
+    #[cfg(target_os = "macos")]
     REGISTER.call_once(|| unsafe { objc2_video_toolbox::VTRegisterSupplementalVideoDecoderIfAvailable(AV1) });
     // SAFETY: as above.
     unsafe { objc2_video_toolbox::VTIsHardwareDecodeSupported(AV1) }

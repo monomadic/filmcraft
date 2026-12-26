@@ -111,7 +111,7 @@ impl HybridDecoder {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(crate) fn enable_h264_restart(&mut self, restart: RestartH264) {
         self.restart_h264 = Some(restart);
     }

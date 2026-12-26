@@ -2,7 +2,7 @@
 //! system's codecs.
 //!
 //! [`register`] puts the platform's hardware decoder factory in front of FilmCraft's own decoders
-//! (`filmcraft_codecs::register_video_decoder`). Today that is VideoToolbox on macOS for H.264
+//! (`filmcraft_codecs::register_video_decoder`). Today that is VideoToolbox on macOS and iOS for H.264
 //! (`avcC`) and HEVC (`hvcC`) streams, 8- and 10-bit, 4:2:0 and 4:2:2, VP9 (`vpcC`, profile 0
 //! and 2, on Macs with a VP9 decoder) and AV1 (`av1C`, main profile 8- and 10-bit, on Macs with an
 //! AV1 decoder: the M3 and later); Media Foundation / DXVA on
@@ -49,7 +49,7 @@ pub mod nvdec;
 pub mod nvenc;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod vaapi;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
 pub mod videotoolbox;
 #[cfg(target_os = "macos")]
@@ -73,14 +73,17 @@ pub enum Availability {
 pub fn register() -> Availability {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     filmcraft_export::register_encoder(nvenc::export::factory);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         filmcraft_codecs::register_video_decoder(videotoolbox_factory);
-        filmcraft_export::register_encoder(hardware_encode::videotoolbox_encoder_factory);
-        filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, hardware_encode::hevc_available);
-        // the probe creates a hardware session (about 0.1 s): answer it now, off the UI thread,
-        // before the first draw of the format list asks
-        hardware_encode::warm_hevc_probe();
+        #[cfg(target_os = "macos")]
+        {
+            filmcraft_export::register_encoder(hardware_encode::videotoolbox_encoder_factory);
+            filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, hardware_encode::hevc_available);
+            // the probe creates a hardware session (about 0.1 s): answer it now, off the UI thread,
+            // before the first draw of the format list asks
+            hardware_encode::warm_hevc_probe();
+        }
         filmcraft_codecs::hw::set_hw_backend("VideoToolbox");
         Availability::Available("VideoToolbox")
     }
@@ -135,7 +138,7 @@ pub fn register() -> Availability {
         }
         available
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
     {
         Availability::Unavailable("no hardware video decoder for this system yet")
     }
@@ -143,7 +146,7 @@ pub fn register() -> Availability {
 
 /// Whether [`register`] has put a hardware decoder factory in front of our decoders.
 pub fn registered() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         filmcraft_codecs::video_decoder_registered(videotoolbox_factory)
     }
@@ -159,7 +162,7 @@ pub fn registered() -> bool {
         }
         filmcraft_codecs::video_decoder_registered(vaapi_factory)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -168,7 +171,7 @@ pub fn registered() -> bool {
 /// Whether this system's hardware decoder takes the stream of `entry` (whatever the Hardware
 /// decoding setting says): diagnostics and tests.
 pub fn hardware_decoder_for(entry: &filmcraft_isobmff::SampleEntry) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         videotoolbox_decoder(entry).is_some_and(|r| r.is_ok())
     }
@@ -186,7 +189,7 @@ pub fn hardware_decoder_for(entry: &filmcraft_isobmff::SampleEntry) -> bool {
             vaapi::VaDecoder::new(info).is_ok()
         })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
     {
         let _ = entry;
         false
@@ -195,7 +198,7 @@ pub fn hardware_decoder_for(entry: &filmcraft_isobmff::SampleEntry) -> bool {
 
 /// A VideoToolbox decoder for an `avcC` / `hvcC` / `vpcC` / `av1C` stream with its stream info, the
 /// reason VideoToolbox does not take it, or `None` for other codecs.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn videotoolbox_decoder(
     entry: &filmcraft_isobmff::SampleEntry,
 ) -> Option<std::result::Result<(videotoolbox::VtDecoder, filmcraft_codecs::hw::StreamInfo), String>> {
@@ -217,7 +220,7 @@ fn videotoolbox_decoder(
 
 /// The VideoToolbox factory: a [`HybridDecoder`] around [`videotoolbox::VtDecoder`] for `avcC` /
 /// `hvcC` / `vpcC` / `av1C` streams VideoToolbox can decode in hardware, `None` otherwise.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn videotoolbox_factory(entry: &filmcraft_isobmff::SampleEntry) -> Option<filmcraft_codecs::Result<Box<dyn filmcraft_codecs::VideoDecoder>>> {
     if !filmcraft_codecs::hw::hardware_decoding() {
         return None;
