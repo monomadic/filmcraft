@@ -17,7 +17,8 @@
 //! encoder waiting. On the planar path ([`VtEncoder::new`], [`VtEncoder::encode`]) pictures go in as
 //! 8-bit 4:2:0 (NV12) pixel buffers filled from planar BT.709 limited-range Y'CbCr, the layout of
 //! `filmcraft_export::rgba_to_yuv420_8`, so the colours match the built-in encoder's; it is the
-//! fallback for a VideoToolbox that does not take RGB input. VideoToolbox encodes asynchronously;
+//! fallback for a VideoToolbox that does not take RGB input. HEVC Main 10 uses
+//! [`VtEncoder::encode_10`] with P010 buffers. VideoToolbox encodes asynchronously;
 //! its output callback (on a VideoToolbox thread) copies each compressed frame (length-prefixed NAL
 //! units) into a queue that [`VtEncoder::encode_picture`] and [`VtEncoder::flush`] drain.
 //!
@@ -49,11 +50,12 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kVTCompressionPropertyKey_YCbCrMatrix, kVTProfileLevel_H264_Baseline_AutoLevel,
-    kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_H264_Main_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
+    kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_H264_Main_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel, kVTProfileLevel_HEVC_Main10_AutoLevel,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 
 /// The pixel format of the planar input path: biplanar Y + interleaved CbCr, video range.
+const P010_VIDEO: u32 = u32::from_be_bytes(*b"x420");
 const NV12_VIDEO: u32 = u32::from_be_bytes(*b"420v");
 /// The pixel format of the RGB input path: 8-bit B, G, R, A bytes (`kCVPixelFormatType_32BGRA`).
 const BGRA_8: u32 = u32::from_be_bytes(*b"BGRA");
@@ -77,14 +79,25 @@ pub enum VtProfile {
     High,
     /// HEVC Main: 8-bit 4:2:0.
     HevcMain,
+    /// HEVC Main 10: 10-bit 4:2:0, pictures through [`VtEncoder::encode_10`].
+    HevcMain10,
 }
 
 impl VtProfile {
     pub fn codec(self) -> VtCodec {
         match self {
             VtProfile::Baseline | VtProfile::Main | VtProfile::High => VtCodec::H264,
-            VtProfile::HevcMain => VtCodec::Hevc,
+            VtProfile::HevcMain | VtProfile::HevcMain10 => VtCodec::Hevc,
         }
+    }
+
+    /// Whether the session takes 10-bit pictures ([`VtEncoder::encode_10`]).
+    pub fn ten_bit(self) -> bool {
+        self == VtProfile::HevcMain10
+    }
+
+    fn pixel_format(self) -> u32 {
+        if self.ten_bit() { P010_VIDEO } else { NV12_VIDEO }
     }
 }
 
@@ -102,6 +115,8 @@ pub enum VtRate {
 pub enum VtInput {
     /// Biplanar 8-bit 4:2:0 (NV12), filled from planar Y'CbCr by [`VtEncoder::encode`].
     Nv12,
+    /// Biplanar 10-bit 4:2:0, filled from planar codes by [`VtEncoder::encode_10`].
+    P010,
     /// 8-bit BGRA, filled from the export's straight RGBA8 picture by [`VtEncoder::encode_rgba`];
     /// VideoToolbox converts it to 4:2:0.
     Bgra,
@@ -387,32 +402,55 @@ fn plane_mut<'l>(pb: &CVImageBuffer, _lock: &'l mut Locked<'_>, i: usize) -> Res
     Ok((data, stride, width, height))
 }
 
-/// Copy planar Y / U / V (`w`×`h` luma, `⌈w/2⌉`×`⌈h/2⌉` chroma, tightly packed) into an NV12 buffer.
-fn fill(pb: &CVImageBuffer, w: usize, h: usize, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), String> {
+/// One sample as the buffer stores it: a byte (NV12), or a 10-bit code in the high bits of a
+/// little-endian 16-bit word (P010).
+trait Sample: Copy {
+    const BYTES: usize;
+    fn put(self, out: &mut [u8]);
+}
+impl Sample for u8 {
+    const BYTES: usize = 1;
+    fn put(self, out: &mut [u8]) {
+        out[0] = self;
+    }
+}
+impl Sample for u16 {
+    const BYTES: usize = 2;
+    fn put(self, out: &mut [u8]) {
+        out[..2].copy_from_slice(&(self.min(1023) << 6).to_le_bytes());
+    }
+}
+
+/// Copy planar Y / U / V (`w`×`h` luma, `⌈w/2⌉`×`⌈h/2⌉` chroma, tightly packed) into a biplanar
+/// buffer: NV12 for bytes, P010 for 10-bit codes (a code above 1023 is clamped).
+fn fill<T: Sample>(pb: &CVImageBuffer, w: usize, h: usize, y: &[T], u: &[T], v: &[T]) -> Result<(), String> {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     if y.len() < w * h || u.len() < cw * ch || v.len() < cw * ch {
         return Err("the Y'CbCr planes are smaller than the picture".into());
     }
+    let n = T::BYTES;
     // SAFETY: `pb` is a valid pixel buffer (the caller holds it retained).
     if unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags(0)) } != 0 {
         return Err("cannot lock the input buffer".into());
     }
     let mut lock = Locked(pb);
     let (luma, ls, lw, lh) = plane_mut(pb, &mut lock, 0)?;
-    if lw < w || lh < h || ls < w {
+    if lw < w || lh < h || ls < w * n {
         return Err("the input buffer's luma plane is smaller than the picture".into());
     }
     for (row, src) in luma.chunks_mut(ls).zip(y.chunks_exact(w)).take(h) {
-        row[..w].copy_from_slice(src);
+        for (out, &s) in row.chunks_exact_mut(n).zip(src) {
+            s.put(out);
+        }
     }
     let (chroma, cs, cpw, cph) = plane_mut(pb, &mut lock, 1)?;
-    if cpw < cw || cph < ch || cs < cw * 2 {
+    if cpw < cw || cph < ch || cs < cw * 2 * n {
         return Err("the input buffer's chroma plane is smaller than the picture".into());
     }
     for ((row, us), vs) in chroma.chunks_mut(cs).zip(u.chunks_exact(cw)).zip(v.chunks_exact(cw)).take(ch) {
-        for ((pair, &cb), &cr) in row.as_chunks_mut::<2>().0.iter_mut().zip(us).zip(vs) {
-            pair[0] = cb;
-            pair[1] = cr;
+        for ((pair, &cb), &cr) in row.chunks_exact_mut(2 * n).zip(us).zip(vs) {
+            cb.put(&mut pair[..n]);
+            cr.put(&mut pair[n..]);
         }
     }
     drop(lock);
@@ -507,7 +545,8 @@ impl VtEncoder {
     /// Create a session that takes planar Y'CbCr pictures ([`VtEncoder::encode`]), or say why
     /// hardware encoding is not used for this configuration.
     pub fn new(config: VtConfig) -> Result<VtEncoder, String> {
-        Self::with_input(config, VtInput::Nv12)
+        let input = if config.profile.ten_bit() { VtInput::P010 } else { VtInput::Nv12 };
+        Self::with_input(config, input)
     }
 
     /// Create a session that takes the export's RGBA pictures as they are ([`VtEncoder::encode_rgba`]):
@@ -538,7 +577,7 @@ impl VtEncoder {
         let spec = CFDictionary::<CFString, CFType>::from_slices(&[require_key], &[CFBoolean::new(true).as_ref()]);
 
         let pixel_format = match input {
-            VtInput::Nv12 => NV12_VIDEO,
+            VtInput::Nv12 | VtInput::P010 => config.profile.pixel_format(),
             VtInput::Bgra => BGRA_8,
         };
         let (pf, cw, ch) = (CFNumber::new_i32(pixel_format as i32), CFNumber::new_i32(w as i32), CFNumber::new_i32(h as i32));
@@ -591,6 +630,7 @@ impl VtEncoder {
                     VtProfile::Main => kVTProfileLevel_H264_Main_AutoLevel,
                     VtProfile::High => kVTProfileLevel_H264_High_AutoLevel,
                     VtProfile::HevcMain => kVTProfileLevel_HEVC_Main_AutoLevel,
+                    VtProfile::HevcMain10 => kVTProfileLevel_HEVC_Main10_AutoLevel,
                 },
             )
         };
@@ -694,7 +734,7 @@ impl VtEncoder {
                     self.config.width as usize,
                     self.config.height as usize,
                     match self.input {
-                        VtInput::Nv12 => NV12_VIDEO,
+                        VtInput::Nv12 | VtInput::P010 => self.config.profile.pixel_format(),
                         VtInput::Bgra => BGRA_8,
                     },
                     Some(self.attrs.as_ref()),
@@ -707,11 +747,21 @@ impl VtEncoder {
         Ok(unsafe { CFRetained::from_raw(raw) })
     }
 
+    /// Submit planar Main 10 samples in the low ten bits of each word.
+    pub fn encode_10(&mut self, index: u64, y: &[u16], u: &[u16], v: &[u16]) -> Result<Vec<VtPacket>, String> {
+        if self.input != VtInput::P010 {
+            return Err("expected a planar Main 10 session".into());
+        }
+        let buffer = self.new_buffer()?;
+        fill(&buffer, self.config.width as usize, self.config.height as usize, y, u, v)?;
+        self.encode_picture(index, &buffer)
+    }
+
     /// Submit picture number `index` (planar BT.709 limited-range Y'CbCr, tightly packed) to a
     /// planar session ([`VtEncoder::new`]) and return the compressed frames that came out meanwhile.
     pub fn encode(&mut self, index: u64, y: &[u8], u: &[u8], v: &[u8]) -> Result<Vec<VtPacket>, String> {
         if self.input != VtInput::Nv12 {
-            return Err("this session takes RGBA pictures, not Y'CbCr planes".into());
+            return Err("expected a planar 8-bit session".into());
         }
         let buffer = self.new_buffer()?;
         fill(&buffer, self.config.width as usize, self.config.height as usize, y, u, v)?;
