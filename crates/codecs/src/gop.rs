@@ -727,6 +727,14 @@ fn random_access_at_or_before(s: &dyn VideoSamples, mut key: usize, mut is_ra: i
 }
 
 impl GopCache {
+    /// The sample table the cache is used with was replaced: its sample indices now name other
+    /// samples, so the running decoder's position means nothing. The next request that has to
+    /// decode restarts at a sync sample. Decoded frames stay (they are keyed by pts, which the
+    /// new table shares), as does the decoder itself.
+    pub fn forget_position(&self) {
+        self.shared.state.lock().unwrap_or_else(PoisonError::into_inner).next = usize::MAX;
+    }
+
     pub fn new(explicit_color: Option<ColorInfo>) -> Self {
         // unit tests count decoder restarts: each of their caches gets a pool of its own
         let pool = if cfg!(test) { Arc::new(Pool::new(MAX_LIVE_DECODERS, IDLE, FRAME_BUDGET).tiered(RECENT, HARD_DECODERS)) } else { Pool::global() };

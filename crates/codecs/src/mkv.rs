@@ -15,13 +15,13 @@
 //! express: their packets run on from one another (see [`audio_starts`]).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft_media::dolby_vision::DolbyVisionSummary;
 use filmcraft_color::{ColorInfo, Transfer};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_isobmff::{AvcConfig, CodecConfig, FourCc, HevcConfig, PcmConfig, SampleEntry, VpcConfig};
-use filmcraft_matroska::{Codec, MkvFile, TrackKind};
+use filmcraft_matroska::{Codec, Demuxer, MkvFile, OpenOptions, Packet, Sample, TrackKind};
 use filmcraft_media::{AudioStreamInfo, FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, SharedSource, VideoStreamInfo};
 use filmcraft_time::{FrameRate, Tick};
 
@@ -69,7 +69,172 @@ pub struct MkvSource {
     /// The alpha layer of a VP8 / VP9 track with `AlphaMode` 1 (WebM transparency, #402).
     alpha: Option<Arc<crate::webm_alpha::AlphaLayer>>,
     /// The playable audio tracks in file order: `info.audio_streams[k]` describes `audios[k]`.
+    /// Empty when the video is indexed lazily: audio is then served by [`MkvSource::indexed`].
     audios: Vec<MkvAudio>,
+    /// The video track's window of scanned Cue spans, when the file was opened without a full
+    /// index; `file`'s sample tables then hold the first span only.
+    lazy: Option<Mutex<LazyState>>,
+    /// The fully indexed source, made on first use by what the lazy window does not serve.
+    full: OnceLock<Result<Box<MkvSource>, String>>,
+}
+
+/// The video track of a file opened from its Cues, indexed one Cue span at a time.
+///
+/// Span `k` holds the video samples from cued keyframe `k` (the file's start for `k = 0`) up to,
+/// not including, the first keyframe at or after cue `k + 1`. The window is a contiguous run of
+/// spans whose samples are numbered from the window's start: playing on extends it at the end,
+/// which keeps every index the frame cache knows; asking for a frame outside it and the next span
+/// replaces it, and the cache is told its indices are void ([`GopCache::forget_position`]).
+///
+/// A frame presented in span `k` may be STORED in span `k + 1`: an open GOP's leading pictures
+/// (HEVC RASL, MPEG-2 B-frames before an open-GOP I) follow the random-access picture of cue
+/// `k + 1` in the file but show before it, and decode from span `k`'s keyframe. So a request in
+/// span `k` holds spans `k` and `k + 1` both.
+struct LazyState {
+    demux: Demuxer<crate::Src>,
+    /// Index of the video track in `MkvFile::tracks`.
+    track: usize,
+    /// Times of the cued keyframes, in track ticks as stored (before the origin is taken off).
+    spans: Vec<i64>,
+    /// Ticks taken off every timestamp (see [`media_origin`]).
+    origin: i64,
+    /// First and last span of the window.
+    window: (usize, usize),
+    samples: Vec<Sample>,
+    /// Indices into `samples` of the keyframes, ascending.
+    sync: Vec<usize>,
+}
+
+/// The sample table entry of a demuxed packet (stored size: without the bytes header stripping
+/// put back).
+fn sample_of(t: &filmcraft_matroska::Track, p: &Packet, origin: i64) -> Sample {
+    let prefix = if t.frames_readable() { t.stripped_header().map_or(0, <[u8]>::len) } else { 0 };
+    Sample {
+        offset: p.offset,
+        size: u32::try_from(p.data.len().saturating_sub(prefix)).unwrap_or(u32::MAX),
+        pts: p.pts.saturating_sub(origin),
+        duration: p.duration,
+        keyframe: p.keyframe,
+        cluster: 0,
+        block_offset: p.offset,
+        lace: p.lace,
+        addition: None,
+    }
+}
+
+impl LazyState {
+    /// Open `bytes` from its Cues, scanning only the first span (of every track: the media origin,
+    /// the frame rate and the audio tracks are read from it). `None` when the file has to be
+    /// indexed whole: no Cues on the video track, no `Info/Duration`, a live Segment, or video the
+    /// window does not handle (VP8's hidden frames, WebM alpha, ProRes, encoded frames).
+    fn open(bytes: &crate::Src) -> Option<(MkvFile, LazyState)> {
+        let mut demux = Demuxer::with_options(bytes.clone(), OpenOptions { index: false, ..Default::default() }).ok()?;
+        let mut file = demux.file().clone();
+        if file.live || stated_duration(&file).is_none() {
+            return None;
+        }
+        let track = file.tracks.iter().position(|t| t.kind == TrackKind::Video)?;
+        let t = &file.tracks[track];
+        let plain = t.frames_readable() && !matches!(t.codec, Codec::Vp8 | Codec::ProRes { .. }) && t.video.as_ref().is_none_or(|v| v.alpha_mode == 0);
+        if !plain {
+            return None;
+        }
+        let number = t.number;
+        let mut spans: Vec<i64> = file.cues.iter().filter(|c| c.positions.iter().any(|p| p.track == number)).map(|c| c.time as i64).collect();
+        spans.sort_unstable();
+        spans.dedup();
+        if spans.len() < 2 {
+            return None;
+        }
+        demux.rewind();
+        let stop = spans[1];
+        loop {
+            let p = match demux.next_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(_) => return None,
+            };
+            if p.track == track && p.keyframe && p.pts >= stop && !file.tracks[track].samples.is_empty() {
+                break;
+            }
+            let Some(ft) = file.tracks.get_mut(p.track) else { continue };
+            let s = sample_of(ft, &p, 0);
+            ft.samples.push(s);
+        }
+        if file.tracks[track].samples.is_empty() {
+            return None;
+        }
+        // A later audio track would disappear from the stream list and change its indices.
+        if file.tracks.iter().any(|t| t.kind == TrackKind::Audio && t.samples.is_empty()) {
+            return None;
+        }
+        let state = LazyState { demux, track, spans, origin: 0, window: (0, 0), samples: Vec::new(), sync: Vec::new() };
+        Some((file, state))
+    }
+
+    /// Append `samples` to the window.
+    fn extend(&mut self, samples: Vec<Sample>) {
+        for s in samples {
+            if s.keyframe {
+                self.sync.push(self.samples.len());
+            }
+            self.samples.push(s);
+        }
+    }
+
+    /// The video samples of span `k`.
+    fn scan(&mut self, k: usize) -> filmcraft_matroska::Result<Vec<Sample>> {
+        if k == 0 {
+            self.demux.rewind();
+        } else {
+            let ns = self.demux.tracks()[self.track].ticks_to_ns(self.spans[k]);
+            self.demux.seek(self.track, ns)?;
+        }
+        let stop = self.spans.get(k + 1).copied();
+        let mut out = Vec::new();
+        while let Some(p) = self.demux.next_packet()? {
+            if p.track != self.track {
+                continue;
+            }
+            if p.keyframe && !out.is_empty() && stop.is_some_and(|s| p.pts >= s) {
+                break;
+            }
+            out.push(sample_of(&self.demux.tracks()[self.track], &p, self.origin));
+        }
+        Ok(out)
+    }
+
+    /// Make the window hold the spans that present `target` (track ticks, origin taken off): its
+    /// own span `k` and `k + 1`, which holds `k`'s last frames when the GOP at cue `k + 1` is open.
+    fn ensure(&mut self, target: i64, cache: &GopCache) -> crate::Result<()> {
+        let raw = target.saturating_add(self.origin);
+        let k = self.spans.partition_point(|&s| s <= raw).saturating_sub(1);
+        let end = (k + 1).min(self.spans.len() - 1);
+        let (first, last) = self.window;
+        if first <= k && end <= last {
+            return Ok(());
+        }
+        if first <= k && k <= last + 1 {
+            // playing on: append the missing spans, every index the cache knows stays valid
+            for span in last + 1..=end {
+                let samples = self.scan(span).map_err(|e| CodecError::Container(e.to_string()))?;
+                self.extend(samples);
+                self.window.1 = span;
+            }
+            return Ok(());
+        }
+        // scanned before anything is replaced: a failed scan leaves the window as it was
+        let mut samples = Vec::new();
+        for span in k..=end {
+            samples.extend(self.scan(span).map_err(|e| CodecError::Container(e.to_string()))?);
+        }
+        self.samples.clear();
+        self.sync.clear();
+        self.extend(samples);
+        self.window = (k, end);
+        cache.forget_position();
+        Ok(())
+    }
 }
 
 /// Audio packet start positions in source sample frames.
@@ -311,6 +476,14 @@ fn rebase(file: &mut MkvFile, origin: i64) {
     }
 }
 
+/// `Info/Duration` when it states a length. A muxer that writes the element first and fills it in at
+/// the end leaves 0 when it never gets there (an interrupted export, a capture still running), and
+/// 0 there means "unknown": ffmpeg, mpv and VLC all measure such a file from its blocks. Taken as
+/// the length it made the clip one frame long.
+fn stated_duration(file: &MkvFile) -> Option<f64> {
+    file.info.duration.filter(|d| *d > 0.0)
+}
+
 /// End of the last sample of track `i`, in its timebase.
 fn track_end(file: &MkvFile, i: usize) -> Option<(i64, &filmcraft_matroska::Track)> {
     let t = file.tracks.get(i)?;
@@ -526,10 +699,27 @@ impl MkvSource {
         Self::open_reader(name, Arc::new(filmcraft_media::reader::MemReader(bytes)))
     }
 
-    /// Open from a random-access reader: only the index is read now, samples on demand.
+    /// Open from a random-access reader: only the index is read now, samples on demand. A file
+    /// with Cues is not even indexed whole (see [`LazyState`]).
     pub fn open_reader(name: &str, reader: filmcraft_media::SharedReader) -> crate::Result<Self> {
         let bytes = crate::Src(reader);
-        let mut file = filmcraft_matroska::open(&bytes).map_err(|e| CodecError::Container(e.to_string()))?;
+        if let Some((file, lazy)) = LazyState::open(&bytes) {
+            return Self::build(name, bytes, file, Some(lazy));
+        }
+        let file = filmcraft_matroska::open(&bytes).map_err(|e| CodecError::Container(e.to_string()))?;
+        Self::build(name, bytes, file, None)
+    }
+
+    /// Open from a reader with every cluster scanned up front.
+    fn open_indexed(name: &str, reader: filmcraft_media::SharedReader) -> crate::Result<Self> {
+        let bytes = crate::Src(reader);
+        let file = filmcraft_matroska::open(&bytes).map_err(|e| CodecError::Container(e.to_string()))?;
+        Self::build(name, bytes, file, None)
+    }
+
+    fn build(name: &str, bytes: crate::Src, mut file: MkvFile, lazy: Option<LazyState>) -> crate::Result<Self> {
+        // a stated 0 is no length: the samples give it, as when `Info/Duration` is absent
+        file.info.duration = stated_duration(&file);
         let vtrack = file.tracks.iter().position(|t| t.kind == TrackKind::Video && !t.samples.is_empty());
         // every audio track is a stream (the track count comes from the file: capped)
         let atracks: Vec<usize> = file
@@ -546,10 +736,13 @@ impl MkvSource {
             return Err(CodecError::Unsupported("no playable tracks".into()));
         }
         let main = vtrack.or(atracks.first().copied());
-        // The Segment's end (`Info/Duration` or the last sample), in Segment time.
-        let segment_end = match file.duration_ns() {
+        // The Segment's end, in Segment time: `Info/Duration`, else where the last picture or sound
+        // ends (a subtitle shown past it would only hold the last picture).
+        let segment_end = match file.info.duration.and_then(|_| file.duration_ns()) {
             Some(ns) => Tick::from_rational(i64::try_from(ns).unwrap_or(i64::MAX), 1, 1_000_000_000),
-            None => main.and_then(|i| track_end(&file, i)).map(|(end, t)| to_tick(t, end)).unwrap_or_default(),
+            None => {
+                vtrack.into_iter().chain(atracks.iter().copied()).filter_map(|i| track_end(&file, i)).map(|(end, t)| to_tick(t, end)).max().unwrap_or_default()
+            }
         };
         // Media time zero is the first picture (or sound): the streams start at their common origin.
         let origin = media_origin(&file, vtrack, &atracks);
@@ -599,7 +792,8 @@ impl MkvSource {
                 explicit_color = Some(color);
             }
             let secs = duration.seconds();
-            let bitrate = (secs > 0.0).then(|| (t.samples.iter().map(|s| s.size as u64).sum::<u64>() as f64 * 8.0 / secs) as u64);
+            let stored = if lazy.is_some() { bytes.0.len() } else { t.samples.iter().map(|s| s.size as u64).sum::<u64>() };
+            let bitrate = (secs > 0.0).then(|| (stored as f64 * 8.0 / secs) as u64);
             let ((w, h), par) = if rotation % 2 == 1 { ((h, w), (v.pixel_aspect().1, v.pixel_aspect().0)) } else { ((w, h), v.pixel_aspect()) };
             Ok(VideoStreamInfo {
                 width: w,
@@ -635,6 +829,9 @@ impl MkvSource {
         // `info.audio_streams[k]` was made from `atracks[k]`, so the two stay index-aligned
         let mut audios = Vec::new();
         for (&i, ainfo) in atracks.iter().zip(&info.audio_streams) {
+            if lazy.is_some() {
+                break; // audio uses the complete index on its first request
+            }
             let Some(t) = file.tracks.get(i) else { continue };
             let rate = ainfo.sample_rate as i64;
             // a FLAC frame header or the start of a Vorbis packet still being fetched fails the
@@ -658,7 +855,32 @@ impl MkvSource {
             let (n, d) = tb(t);
             crate::gop::snap_coarse_units(t.samples.iter().map(|s| s.pts), n, d, v.frame_rate)
         });
-        Ok(Self { info, bytes, file, vtrack, ventry, video: GopCache::new(explicit_color).with_rotation(rotation), snap, alpha, audios })
+        let lazy = lazy.map(|mut l| {
+            l.origin = origin;
+            l.extend(file.tracks[l.track].samples.clone());
+            Mutex::new(l)
+        });
+        Ok(Self {
+            lazy,
+            full: OnceLock::new(),
+            info,
+            bytes,
+            file,
+            vtrack,
+            ventry,
+            video: GopCache::new(explicit_color).with_rotation(rotation),
+            snap,
+            alpha,
+            audios,
+        })
+    }
+
+    /// The fully indexed source, for what the lazy window does not serve (audio).
+    fn indexed(&self) -> Result<&MkvSource, MediaError> {
+        self.full
+            .get_or_init(|| Self::open_indexed(&self.info.name, self.bytes.0.clone()).map(Box::new).map_err(|e| e.to_string()))
+            .as_deref()
+            .map_err(|e| MediaError::Decode(e.clone()))
     }
 
     fn read(&self, track: usize, i: usize) -> crate::Result<Vec<u8>> {
@@ -846,7 +1068,81 @@ impl MkvVideo<'_> {
     }
 }
 
+/// The lazily indexed video track's window as a [`VideoSamples`] table.
+struct LazyVideo<'a> {
+    src: &'a MkvSource,
+    st: &'a LazyState,
+}
+
+impl VideoSamples for LazyVideo<'_> {
+    fn count(&self) -> usize {
+        self.st.samples.len()
+    }
+    fn pts(&self, i: usize) -> i64 {
+        self.st.samples[i].pts
+    }
+    fn sync_before(&self, i: usize) -> usize {
+        match self.st.sync.binary_search(&i) {
+            Ok(k) => self.st.sync[k],
+            Err(0) => 0,
+            Err(k) => self.st.sync[k - 1],
+        }
+    }
+    fn sample_at(&self, t: i64) -> Option<usize> {
+        // as `Track::sample_at_pts`: the last sample presented at or before `t`
+        let s = &self.st.samples;
+        let mut best: Option<usize> = None;
+        for (i, x) in s.iter().enumerate() {
+            if x.pts <= t && best.is_none_or(|b| x.pts >= s[b].pts) {
+                best = Some(i);
+            }
+        }
+        (!s.is_empty()).then(|| best.unwrap_or(0))
+    }
+    fn read(&self, i: usize) -> crate::Result<Vec<u8>> {
+        let t = &self.src.file.tracks[self.st.track];
+        let s = self.st.samples.get(i).ok_or_else(|| CodecError::Container(format!("no sample {i}")))?;
+        let mut data = t.frame_prefix(u64::from(s.size));
+        let at = data.len();
+        data.resize(at + s.size as usize, 0);
+        self.src.bytes.0.read_at(s.offset, &mut data[at..]).map_err(|e| CodecError::Container(e.to_string()))?;
+        Ok(data)
+    }
+    fn sample_size(&self, i: usize) -> Option<u64> {
+        let track = self.src.file.tracks.get(self.st.track)?;
+        u64::from(self.st.samples.get(i)?.size).checked_add(track.frame_prefix_len())
+    }
+    fn make_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
+        MkvVideo { src: self.src, track: self.st.track }.make_decoder()
+    }
+    fn make_exact_decoder(&self) -> crate::Result<Box<dyn VideoDecoder>> {
+        MkvVideo { src: self.src, track: self.st.track }.make_exact_decoder()
+    }
+}
+
 impl MediaSource for MkvSource {
+    fn video_times(&self) -> Option<filmcraft_media::VideoTimes> {
+        let ti = self.vtrack?;
+        let track = &self.file.tracks[ti];
+        // VP8 keeps hidden frames as blocks of their own, which `sample_at` steps over: a list
+        // of block times would name frames nobody sees.
+        if matches!(track.codec, Codec::Vp8) {
+            return None;
+        }
+        // Sample times are stored with the media origin already taken off (`rebase`,
+        // `sample_of`), as `video_frame` looks them up.
+        let (mut times, complete): (Vec<Tick>, bool) = if let Some(lazy) = &self.lazy {
+            let st = lazy.lock().unwrap_or_else(PoisonError::into_inner);
+            let all = st.window.0 == 0 && st.window.1 + 1 >= st.spans.len() && !st.samples.is_empty();
+            (st.samples.iter().map(|s| to_tick(track, s.pts)).collect(), all)
+        } else {
+            (track.samples.iter().map(|s| to_tick(track, s.pts)).collect(), true)
+        };
+        times.sort_unstable();
+        times.dedup();
+        Some(filmcraft_media::VideoTimes { times, complete })
+    }
+
     fn info(&self) -> &MediaInfo {
         &self.info
     }
@@ -857,6 +1153,11 @@ impl MediaSource for MkvSource {
         let rate = self.info.video.as_ref().map(|v| v.frame_rate).unwrap_or_default();
         let target = from_tick(&self.file.tracks[ti], rate, t, self.snap);
         let late = filmcraft_media::cancel::catch_up().map(|m| from_tick(&self.file.tracks[ti], rate, t - m, self.snap));
+        if let Some(lazy) = &self.lazy {
+            let mut st = lazy.lock().unwrap_or_else(PoisonError::into_inner);
+            st.ensure(target, &self.video)?;
+            return Ok(self.video.frame_late(&LazyVideo { src: self, st: &st }, target, late)?);
+        }
         Ok(self.video.frame_late(&MkvVideo { src: self, track: ti }, target, late)?)
     }
 
@@ -867,6 +1168,11 @@ impl MediaSource for MkvSource {
         let rate = self.info.video.as_ref().map(|v| v.frame_rate).unwrap_or_default();
         let target = from_tick(&self.file.tracks[ti], rate, t, self.snap);
         let late = filmcraft_media::cancel::catch_up().map(|m| from_tick(&self.file.tracks[ti], rate, t - m, self.snap));
+        if let Some(lazy) = &self.lazy {
+            let mut st = lazy.lock().unwrap_or_else(PoisonError::into_inner);
+            st.ensure(target, &self.video)?;
+            return Ok(self.video.frame_late_unturned(&LazyVideo { src: self, st: &st }, target, late)?);
+        }
         Ok(self.video.frame_late_unturned(&MkvVideo { src: self, track: ti }, target, late)?)
     }
 
@@ -875,6 +1181,9 @@ impl MediaSource for MkvSource {
     }
 
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
+        if self.lazy.is_some() {
+            return self.indexed()?.audio_stream(stream, start, frames, sample_rate);
+        }
         let a = self.audios.get(stream).ok_or(MediaError::NoStream("audio"))?;
         let n_packets = self.file.tracks.get(a.track).ok_or(MediaError::NoStream("audio"))?.samples.len();
         let ainfo = self.info.audio_streams.get(stream).ok_or(MediaError::NoStream("audio"))?;
@@ -1022,9 +1331,33 @@ mod origin_tests {
         };
         let seen: Vec<u8> = (0..10).map(level).collect();
         assert!(seen.windows(2).all(|p| p[0] < p[1]), "one picture per frame, in order: {seen:?}");
+        let times = src.video_times().expect("frame times").times;
+        assert_eq!(times, (0..10).map(|k| Tick::from_rational(k, 1, 25)).collect::<Vec<_>>(), "on the rebased clock");
         let sound = src.audio(0, 48_000 * 2 / 5, 48_000).unwrap();
         assert!(sound.channels[0][9_590].abs() < 0.001, "silent before the delay");
         assert!((sound.channels[0][9_610] - 0.5).abs() < 0.001, "sound 0.2 s after the first picture");
+    }
+
+    /// With no stated length, a subtitle shown past the last picture does not lengthen the clip: it
+    /// would only hold that picture.
+    #[test]
+    fn a_subtitle_past_the_last_picture_does_not_lengthen_the_clip() {
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MJPEG");
+        v.video_size = Some((16, 16));
+        v.default_duration_ns = Some(40_000_000);
+        let s = TrackSpec::new(TrackKind::Subtitle, "S_TEXT/WEBVTT");
+        let mut w = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![v, s], MuxOptions::default()).unwrap();
+        for k in 0..10u8 {
+            w.write_frame(0, i64::from(k) * 40_000_000, true, &picture(k), None).unwrap();
+            if k == 5 {
+                w.write_frame(1, 200_000_000, true, b"a line", Some(3_000_000_000)).unwrap();
+            }
+        }
+        let mut bytes = w.finish().unwrap().into_inner();
+        let at = bytes.windows(3).position(|w| w == [0x44, 0x89, 0x88]).expect("an 8-byte Info/Duration") + 3;
+        bytes[at..at + 8].fill(0);
+        let src = super::MkvSource::open("captioned.mkv", bytes.into()).unwrap();
+        assert_eq!(src.info().duration, Tick::from_rational(10, 1, 25), "ten pictures at 25 fps");
     }
 }
 
@@ -1127,5 +1460,146 @@ mod vp9_feature_compat_tests {
         let retried = src.audio(960, 480, 48_000).unwrap();
         let fresh = super::MkvSource::open("fresh.mkv", bytes).unwrap().audio(960, 480, 48_000).unwrap();
         assert_eq!(retried.channels, fresh.channels, "the retry decodes from reset state, like a fresh source");
+    }
+}
+
+#[cfg(test)]
+mod lazy_index_tests {
+    use std::sync::Arc;
+
+    use filmcraft_frame::PixelData;
+    use filmcraft_matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
+    use filmcraft_media::{ByteReader, FrameRequest, MediaSource, SharedReader};
+    use filmcraft_time::Tick;
+
+    const FPS: i64 = 10;
+    const FRAMES: i64 = 400;
+
+    /// A 256×256 Motion-JPEG picture whose grey level is `k` (busy enough to weigh tens of KB, so
+    /// the clip is far bigger than the demuxer's read window).
+    fn picture(k: u8) -> Vec<u8> {
+        let img = image::GrayImage::from_fn(256, 256, |x, y| image::Luma([if (x ^ y) & 1 == 0 { k } else { k.wrapping_add(((x * 7 + y * 13) % 5) as u8) }]));
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode_image(&img).unwrap();
+        out
+    }
+
+    /// Forty seconds at 10 fps, a keyframe every second (so a cluster and a Cue every second), with
+    /// a PCM track whose level follows the second it is in.
+    fn clip() -> Arc<[u8]> {
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MJPEG");
+        v.video_size = Some((256, 256));
+        v.default_duration_ns = Some(1_000_000_000 / FPS as u64);
+        let mut a = TrackSpec::new(TrackKind::Audio, "A_PCM/INT/LIT");
+        a.audio = Some((8_000.0, 1, Some(16)));
+        let mut w = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![v, a], MuxOptions::default()).unwrap();
+        for k in 0..FRAMES {
+            let pts = k * 1_000_000_000 / FPS;
+            w.write_frame(0, pts, k % FPS == 0, &picture(k as u8), None).unwrap();
+            if k % 5 == 0 {
+                let level = (k / FPS) as i16 * 500;
+                let pcm: Vec<u8> = (0..4000).flat_map(|_| level.to_le_bytes()).collect();
+                w.write_frame(1, pts, true, &pcm, Some(500_000_000)).unwrap();
+            }
+        }
+        w.finish().unwrap().into_inner().into()
+    }
+
+    /// A reader that records which 4 KiB pages of the file were read: the I/O a disk would see
+    /// (reading a page again comes from the page cache).
+    struct Counting(Arc<[u8]>, std::sync::Mutex<std::collections::BTreeSet<usize>>);
+
+    impl Counting {
+        fn new(bytes: Arc<[u8]>) -> Arc<Self> {
+            Arc::new(Self(bytes, Default::default()))
+        }
+        /// Bytes of the pages read so far.
+        fn touched(&self) -> u64 {
+            self.1.lock().unwrap().len() as u64 * 4096
+        }
+    }
+
+    impl ByteReader for Counting {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let o = offset as usize;
+            let src = self.0.get(o..o + buf.len()).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+            buf.copy_from_slice(src);
+            if !buf.is_empty() {
+                self.1.lock().unwrap().extend(o / 4096..=(o + buf.len() - 1) / 4096);
+            }
+            Ok(())
+        }
+    }
+
+    fn pixels(src: &dyn MediaSource, frame: i64) -> Vec<u8> {
+        let f = src.video_frame(FrameRequest::full(Tick::from_rational(frame, 1, FPS))).unwrap();
+        let PixelData::Rgba8(px) = &f.data else { panic!("MJPEG decodes to RGBA8") };
+        px.to_vec()
+    }
+
+    /// An interrupted export: the muxer wrote `Info/Duration` as 0 to fill in at the end and never did.
+    #[test]
+    fn a_zero_duration_is_measured_from_the_blocks() {
+        let mut bytes = clip().to_vec();
+        let at = bytes.windows(3).position(|w| w == [0x44, 0x89, 0x88]).expect("an 8-byte Info/Duration") + 3;
+        assert_ne!(bytes[at..at + 8], [0; 8], "the muxer stated the length");
+        bytes[at..at + 8].fill(0);
+        let src = super::MkvSource::open_reader("clip.mkv", Arc::new(filmcraft_media::reader::MemReader(bytes.into()))).unwrap();
+        assert!(src.lazy.is_none(), "no length to open the Cues against: the clusters are indexed");
+        assert_eq!(src.info().duration, Tick::from_rational(FRAMES, 1, FPS), "the length of the blocks, not one frame");
+        let (_, full) = sources();
+        assert_eq!(pixels(&src, FRAMES - 1), pixels(&full, FRAMES - 1), "the last picture plays");
+    }
+
+    fn sources() -> (super::MkvSource, super::MkvSource) {
+        let bytes = clip();
+        let lazy = super::MkvSource::open_reader("clip.mkv", Arc::new(filmcraft_media::reader::MemReader(bytes.clone()))).unwrap();
+        let full = super::MkvSource::open_indexed("clip.mkv", Arc::new(filmcraft_media::reader::MemReader(bytes))).unwrap();
+        (lazy, full)
+    }
+
+    #[test]
+    fn a_file_with_cues_opens_without_indexing_every_cluster() {
+        let bytes = clip();
+        let reader = Counting::new(bytes.clone());
+        let src = super::MkvSource::open_reader("clip.mkv", reader.clone() as SharedReader).unwrap();
+        assert!(src.lazy.is_some(), "opened from the Cues");
+        let _ = pixels(&src, FRAMES / 2);
+        let read = reader.touched();
+        assert!(read * 8 < bytes.len() as u64, "one frame in the middle read {read} of {} bytes", bytes.len());
+        // the full index, for contrast, reads (nearly) the whole file to find the blocks
+        let counted = Counting::new(bytes.clone());
+        let _ = super::MkvSource::open_indexed("clip.mkv", counted.clone() as SharedReader).unwrap();
+        assert!(counted.touched() * 2 > bytes.len() as u64, "the full index scans the clusters: {}", counted.touched());
+        let (_, full) = sources();
+        assert_eq!(src.info().duration, full.info().duration);
+        assert_eq!(src.info().video.as_ref().map(|v| v.frame_rate), full.info().video.as_ref().map(|v| v.frame_rate));
+    }
+
+    #[test]
+    fn the_lazy_window_serves_the_frames_the_full_index_does() {
+        let (lazy, full) = sources();
+        assert!(lazy.lazy.is_some() && full.lazy.is_none());
+        // playing from a jump in, across span boundaries; far jumps both ways; back into a span
+        // the window no longer holds; the first and last frames
+        let walk: Vec<i64> = (60..140).chain([230, 231, 10, 11, 12, 120, 0, FRAMES - 1, 49, 50, 51]).collect();
+        for k in walk {
+            assert_eq!(pixels(&lazy, k), pixels(&full, k), "frame {k}");
+        }
+        let levels: Vec<u8> = (60..140).map(|k| pixels(&lazy, k)[0]).collect();
+        assert!(levels.windows(2).all(|p| p[0] < p[1]), "one picture per frame, in order: {levels:?}");
+    }
+
+    #[test]
+    fn audio_of_a_lazily_opened_file_comes_from_the_full_index() {
+        let (lazy, full) = sources();
+        for start in [0, 8_000 * 3 + 100, 8_000 * 37] {
+            let a = lazy.audio(start, 400, 8_000).unwrap();
+            let b = full.audio(start, 400, 8_000).unwrap();
+            assert_eq!(a.channels, b.channels, "audio at {start}");
+        }
     }
 }

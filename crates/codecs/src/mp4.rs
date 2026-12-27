@@ -607,6 +607,19 @@ impl Mp4Video<'_> {
 }
 
 impl MediaSource for Mp4Source {
+    fn video_times(&self) -> Option<filmcraft_media::VideoTimes> {
+        let t = &self.file.tracks[self.vtrack?];
+        let ts = i64::from(t.timescale);
+        if ts <= 0 {
+            return None;
+        }
+        // Edit-adjusted presentation times: what `video_at` looks requests up by.
+        let mut times: Vec<Tick> = (0..self.video_held).filter_map(|k| t.presentation_pts(k)).map(|p| Tick::from_rational(p, 1, ts)).collect();
+        times.sort_unstable();
+        times.dedup();
+        Some(filmcraft_media::VideoTimes { times, complete: true })
+    }
+
     fn info(&self) -> &MediaInfo {
         &self.info
     }

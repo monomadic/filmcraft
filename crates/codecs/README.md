@@ -42,3 +42,18 @@ cargo test -p filmcraft-codecs --lib audio::panic_tests
 FILMCRAFT_REQUIRE_ORACLES=1 cargo test -p filmcraft-codecs
 cargo xtask ci
 ```
+
+## Abner and Switchblade integration
+
+The fork exposes presentation timestamps through `MediaSource::video_times`.
+MP4 reports the samples present in the file. Cue-indexed Matroska reports
+the current span of video times and marks it incomplete until the window
+covers the whole video. It reads the following span for open GOPs and
+builds the full index for audio. Without usable cues, a positive duration
+or a complete first-span audio track list, opening uses the full index.
+An absent or zero duration is measured from audio and video blocks.
+
+The base is upstream `ad4a6dd8d`. VP9 and AV1 VideoToolbox decoding come
+from upstream. The fork keeps the macOS H.264 IDR restart and HEVC Main 10
+session support in the platform crate. Abner uses Frontload for reserved
+MP4 and Matroska indexes since upstream moved muxing to craft-libs.

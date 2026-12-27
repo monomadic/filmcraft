@@ -225,6 +225,9 @@ fn unedited_composition_delay_starts_at_the_first_picture() {
     };
     let seen: Vec<u32> = (0..4).map(luma).collect();
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "one picture per frame, in order: {seen:?}");
+    let times = src.video_times().expect("frame times");
+    assert!(times.complete);
+    assert_eq!(times.times, (0..4).map(|k| Tick::from_rational(k, 1, 25)).collect::<Vec<_>>());
 }
 
 /// Overwrite the big-endian u32 `skip` bytes after the first `fourcc` box type.
