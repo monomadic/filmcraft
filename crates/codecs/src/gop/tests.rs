@@ -1695,3 +1695,40 @@ fn bench_4k_multi_clip_scrub_across_ram_tiers() {
         drop(c);
     }
 }
+
+#[test]
+fn revisiting_scrub_landings_reuses_decoded_pictures_across_groups() {
+    let s = samples(500, 60, 2, false);
+    let mut c = GopCache::new(None);
+    c.budget = 16 * 4;
+    let seek = |i: i64, kind| with_scrub(kind, || c.frame(&s, i * 1000).expect("frame"));
+    let targets = [228, 183, 138, 93, 48];
+    for i in targets {
+        assert_eq!(index_of(&seek(i, Scrub::Exact)), i as usize);
+    }
+    for i in [360, 300, 240, 180] {
+        assert_eq!(index_of(&seek(i, Scrub::Keyframe)), i as usize);
+    }
+    let before = s.decodes.load(Ordering::Relaxed);
+    for i in targets {
+        assert_eq!(index_of(&seek(i, Scrub::Exact)), i as usize);
+    }
+    assert_eq!(before, s.decodes.load(Ordering::Relaxed));
+    assert!(c.shared.state.lock().unwrap().bytes <= c.budget);
+}
+
+#[test]
+fn backward_steps_reuse_output_without_disturbing_forward_decoder() {
+    let s = samples(200, 90, 0, false);
+    let mut c = GopCache::new(None);
+    c.budget = 12 * 4;
+    with_scrub(Scrub::Exact, || {
+        for i in [80, 40, 39, 38, 37] {
+            assert_eq!(index_of(&c.frame(&s, i * 1000).unwrap()), i as usize);
+        }
+    });
+    let before = s.decodes.load(Ordering::Relaxed);
+    assert_eq!(index_of(&c.frame(&s, 41_000).unwrap()), 41);
+    assert_eq!(s.decodes.load(Ordering::Relaxed), before + 1);
+    assert_eq!(s.resets.load(Ordering::Relaxed), 2);
+}

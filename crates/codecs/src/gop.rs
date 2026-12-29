@@ -214,7 +214,62 @@ fn decode_start(s: &dyn VideoSamples, i: usize) -> usize {
 // no output must not grow the history without bound.
 const SKIP_HISTORY: usize = 128;
 
+/// A resolved frame request. The caller chooses the landing timestamp;
+/// this hint only changes retention, never the returned picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scrub {
+    /// A precise landing or a step backwards through an inter-frame run.
+    Exact,
+    /// A keyframe preview, kept separately from exact landings.
+    Keyframe,
+}
+
+thread_local! {
+    static SCRUB: std::cell::Cell<Option<Scrub>> = const { std::cell::Cell::new(None) };
+}
+
+/// Mark a synchronous source request as interactive. The GOP cache records
+/// the resolved PTS before handing work to a decoder thread.
+pub fn with_scrub<R>(kind: Scrub, request: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Scrub>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCRUB.set(self.0);
+        }
+    }
+    let _restore = Restore(SCRUB.replace(Some(kind)));
+    request()
+}
+
+// Store timestamps only. Pictures, including reusable intermediate decoder
+// output, stay in the existing byte-accounted pool with its quality checks.
+#[derive(Default)]
+struct History {
+    exact: VecDeque<i64>,
+    keys: VecDeque<i64>,
+    reverse: bool,
+}
+
+impl History {
+    fn visit(&mut self, kind: Option<Scrub>, pts: i64, previous: i64) {
+        self.reverse = kind == Some(Scrub::Exact) && pts < previous;
+        let (recent, limit) = match kind {
+            Some(Scrub::Exact) => (&mut self.exact, 6),
+            Some(Scrub::Keyframe) => (&mut self.keys, 2),
+            None => return,
+        };
+        recent.retain(|&p| p != pts);
+        recent.push_front(pts);
+        recent.truncate(limit);
+    }
+
+    fn protects(&self, pts: i64) -> bool {
+        self.exact.contains(&pts) || self.keys.contains(&pts)
+    }
+}
+
 struct State {
+    history: History,
     decoder: Option<Box<dyn VideoDecoder>>,
     /// The decoder only produces intra pictures: frames decode independently and in parallel.
     intra: bool,
@@ -745,6 +800,7 @@ impl GopCache {
     fn in_pool(explicit_color: Option<ColorInfo>, pool: Arc<Pool>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
+                history: History::default(),
                 decoder: None,
                 intra: false,
                 spare: Vec::new(),
@@ -900,7 +956,7 @@ impl GopCache {
         let pivot = if st.pin != i64::MIN { st.pin } else { pts };
         while st.bytes > budget && st.frames.len() > 1 {
             let (Some(&first), Some(&last)) = (st.frames.keys().next(), st.frames.keys().next_back()) else { break };
-            let mut victim = if pivot - first > last - pivot { first } else { last };
+            let mut victim = if pivot.abs_diff(first) > last.abs_diff(pivot) { first } else { last };
             if victim == pivot || victim == pts {
                 victim = if victim == first { last } else { first };
                 if victim == pivot || victim == pts {
@@ -917,6 +973,22 @@ impl GopCache {
                     } else {
                         break;
                     }
+                }
+            }
+            // Keep recent landings across long GOP walks. During reverse
+            // motion bias the remaining window toward earlier output, so
+            // stepping backwards can consume pictures from this same walk.
+            // Never displace the requested picture or relax the byte cap.
+            if st.history.protects(victim) || st.history.reverse {
+                let eligible = |p: &&i64| **p != pivot && **p != pts && !st.history.protects(**p);
+                let low = st.frames.keys().find(eligible);
+                let high = st.frames.keys().rev().find(eligible);
+                if let (Some(&lo), Some(&hi)) = (low, high) {
+                    let distance = |p: i64| {
+                        let weight = if st.history.reverse && p > pivot { 3 } else { 1 };
+                        p.abs_diff(pivot).saturating_mul(weight)
+                    };
+                    victim = if distance(lo) > distance(hi) { lo } else { hi };
                 }
             }
             if let Some(v) = st.frames.remove(&victim) {
@@ -1033,6 +1105,8 @@ impl GopCache {
         let mut st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         let _decoding = DecodingGuard::enter(me);
         st.last_used = Instant::now();
+        let previous = st.pin;
+        st.history.visit(SCRUB.get(), want_pts, previous);
         st.pin = want_pts;
         if exact && st.inexact {
             // An export never takes a picture from a decoder with a tolerance (#6446): what such
